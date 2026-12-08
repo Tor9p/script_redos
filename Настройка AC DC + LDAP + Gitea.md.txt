@@ -1,0 +1,368 @@
+## Первичная настройка 
+1. Отключение KDE и перевод онли в TUI
+	`systemctl set-default multi-user.target`
+	(*что бы вернуть kde: `systemctl set-default graphical.target`*)
+
+---
+#### далее все через root
+---
+
+### 1. Перевод SELinux в пассивный режим - pass
+> `setenforce 0 && sed -i "s/SELINUX=enforcing/SELINUX=permissive/" /etc/selinux/config`
+
+### 2. Задаем полное доменное имя сервера - pass
+	`hostnamectl set-hostname dc1.kab7.lan`
+
+### 3. настройка nmtui
+![[Pasted image 20261121205039.png]]
+![[Pasted image 20261121205308.png]]
+
+>  *(**Подсеть кабинета:** `10.7.0.0/24` или `172.16.7.0/24`
+	**Ваш сервер (РЕД ОС + Samba 4 + Gitea + Moodle):** `10.7.0.10/24` (или `10.7.0.2/24` — главное, чтобы адрес был за пределами пула DHCP).
+	В настройках **DHCP-сервера на LAN-интерфейсе** шлюза вы указываете:
+        - Диапазон выдачи IP: `10.7.0.50` — `10.7.0.200`.
+        - Шлюз по умолчанию (Gateway): `10.7.0.1`.
+        - **DNS-сервер:** `10.7.0.10` (IP вашего сервера на РЕД ОС!).
+)*
+
+### 4.  запись соответствия имени в `/etc/hosts`
+	   `echo "192.168.1.52 dc1.kab7.lan dc1" >> /etc/hosts`
+
+	update system: `dnf makecache && dnf update -y`
+
+---
+
+### 5. Установка и развертывание контроллера домена Samba 4
+
+> напомню, домен стоит dc1.kab7.lan
+
+Установка пакетов: `dnf install samba-dc krb5-workstation bind-utils -y`
+
+Дальше удали дефолтный конфиг Samba и запустите мастер создания домена:
+`rm -f /etc/samba/smb.conf`
+`samba-tool domain provision --use-rfc2307 --interactive`
+
+После применяете все изменения:
+```
+cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
+systemctl disable --now smb nmb winbind
+systemctl unmask samba
+systemctl enable --now samba
+```
+
+Далее выполняем пробросов портов: 
+- Не забыть сначала запустить firewalld и добавить в аз: `sudo systemctl enable --now firewalld`
+```
+firewall-cmd --permanent \
+  --add-port=53/tcp --add-port=53/udp \
+  --add-port=88/tcp --add-port=88/udp \
+  --add-port=123/udp \
+  --add-port=135/tcp \
+  --add-port=139/tcp \
+  --add-port=389/tcp --add-port=389/udp \
+  --add-port=445/tcp \
+  --add-port=464/tcp --add-port=464/udp \
+  --add-port=636/tcp \
+  --add-port=3268/tcp \
+  --add-port=3269/tcp \
+  --add-port=49152-65535/tcp && firewall-cmd --reload
+```
+
+Проверить работоспособность samba4:
+```
+host -t SRV _ldap._tcp.kab7.lan
+kinit administrator
+```
+
+Если надо отключить истекание пароля через 42 дня, то:
+`sudo samba-tool user setexpiry administrator --noexpiry`
+
+---
+
+### 6. Установка Docker, развертывание Gitea
+
+Установите Docker и Docker Compose
+```
+sudo dnf install docker-ce docker-compose -y
+sudo systemctl enable --now docker
+```
+_(Если пакет `docker-compose-plugin` не найдется в вашей версии репо redOS, поставьте `sudo dnf install docker-compose-plugin -y`)._
+
+Создание структуры папок и `docker-compose.yml`
+```
+sudo mkdir -p /opt/gitea && cd /opt/gitea
+sudo tee docker-compose.yml << 'EOF'
+services:
+  server:
+    image: gitea/gitea:latest
+    container_name: gitea
+    environment:
+      - USER_UID=1000
+      - USER_GID=1000
+    restart: always
+    volumes:
+      - ./gitea:/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    ports:
+      - "3000:3000"
+      - "2222:22"
+EOF
+```
+
+Запусти контейнер: `sudo systemctl enable --now docker && sudo docker compose up -d`
+
+Открие портов в брандмауэре и запуск контейнера:
+```
+sudo firewall-cmd --permanent --add-port=3000/tcp --add-port=2222/tcp
+sudo firewall-cmd --reload
+sudo docker compose up -d
+```
+
+#### Настройка Gitea и LDAP
+1. ![[file1.png]]
+	_(быстрая настройка самого Gitea, никаких проблем, вроде)_
+
+2.  **Настройка LDAP** _(написано ИИ)_
+
+	Как только окажетесь внутри Gitea, настройте авторизацию через ваш домен `KAB7.LAN` чтобы не заводить пользователей вручную:
+
+1. Нажмите на иконку профиля в правом верхнем углу → **Site Administration (Панель управления)** → в меню слева выберите **Authentication Sources (Источники аутентификации)** → нажмите **Add Authentication Source**.
+2. Заполните поля формы:
+    - **Authentication Type:** `LDAP (via BindDN)`
+    - **Authentication Name:** `Samba AD (KAB7.LAN)`
+    - **Security Protocol:** `Unencrypted` (так как серверы работают внутри одной ВМ/локальной сети)
+    - **Host:** `192.168.1.52`
+    - **Port:** `389`
+    - **Bind DN:** `CN=Administrator,CN=Users,DC=kab7,DC=lan`
+    - **Bind Password:** пароль администратора домена, который вы задавали при настройке Samba
+    - **User Search Base:** `CN=Users,DC=kab7,DC=lan`
+    - **User Filter:** `(&(objectCategory=Person)(objectClass=user)(sAMAccountName=%s))`
+    - **Username Attribute:** `sAMAccountName`
+    - **First Name Attribute:** `givenName`
+    - **Surname Attribute:** `sn`
+    - **Email Attribute:** `mail`
+3. Поставьте галочку **Enable User Synchronization (Включить синхронизацию пользователей)** и нажмите **Add Authentication Source**.
+4. Добавить  в файл `/etc/samba/smb.conf` в секцию `[global]` 
+	строчку `ldap server require strong auth = no` 
+		и перезапустить службу `sudo systemctl restart samba`
+
+---
+
+### 7. Красивый домен git.kab7.lan
+
+- Добавить DNS-запись `git` в Samba 4
+	`sudo samba-tool dns add 127.0.0.1 kab7.lan git A 192.168.1.52 -U administrator`
+- Установка Nginx
+	```
+	sudo dnf install nginx -y
+	sudo firewall-cmd --permanent --add-service=http
+	sudo firewall-cmd --reload
+	```
+- Создайте виртуальный хост, который будет слушать **исключительно `git.kab7.lan`** и перенаправлять запросы внутрь контейнера Gitea (`127.0.0.1:3000`)
+```
+sudo tee /etc/nginx/conf.d/gitea.conf << 'EOF'
+server {
+    listen 80;
+    server_name git.kab7.lan;
+
+    client_max_body_size 100M;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+EOF
+```
+
+- Запуск самого Nginx
+```
+sudo setsebool -P httpd_can_network_connect 1
+sudo systemctl enable --now nginx
+```
+
+- Прописать сам домен в Getea
+	```
+	APP_INI=$(sudo find /opt/gitea -name "app.ini" | head -n 1)
+	echo "Найден файл: $APP_INI"
+	sudo sed -i 's|ROOT_URL = .*|ROOT_URL = http://kab7.lan|' "$APP_INI"
+	sudo sed -i 's|SSH_DOMAIN = .*|SSH_DOMAIN = git.kab7.lan|' "$APP_INI"
+	cd /opt/gitea && sudo docker compose restart
+	```
+
+
+---
+
+
+### Полезные команды
+
+- **Создать пользователя:**  
+    `sudo samba-tool user create <логин> --given-name="Имя" --surname="Фамилия" --mail-address="<логин>@kab7.lan"`
+- **Отключить истечение срока действия пароля** (чтобы пароли студентов/админа не протухали каждые 42 дня):  
+    `sudo samba-tool user setexpiry <логин> --noexpiry`
+- **Сменить пароль пользователю:**  
+    `sudo samba-tool user setpassword <логин>`
+- **Посмотреть список всех пользователей домена:**  
+    `sudo samba-tool user list`
+- **Создать организационные подразделения (OU) и группы.** Чтобы не сваливать всех в общую папку `Users`, создайте отдельные группы (например, `Students`, `Teachers`) и разложите пользователей по ним:
+```
+sudo samba-tool group add Students
+sudo samba-tool group add Teachers
+sudo samba-tool group addmembers Students student1
+```
+
+
+---
+---
+### Скрипт массового создания учеников в Samba 4
+
+Шаг 1. Подготовьте файл со списком учеников (`students.csv`)
+
+Создайте на сервере файл `students.csv` в формате `логин;пароль;Имя;Фамилия` (разделитель — точка с запятой, без заголовка):
+
+```
+cat << 'EOF' > students.csv
+ivanov_ii;Pass1234!;Иван;Иванов
+petrov_pp;Pass5678!;Петр;Петров
+sidorova_aa;Pass9012!;Анна;Сидорова
+EOF
+```
+
+_Важно: пароли должны соответствовать политике сложности Samba AD (минимум 8 символов, заглавные и строчные латинские буквы, цифры или спецсимволы)._
+
+Шаг 2. Создайте и запустите скрипт (`create_students.sh`)
+
+Скрипт создаст группу `Students` (если её ещё нет), заведёт каждого пользователя с почтой `<логин>@kab7.lan` (нужно для Gitea и Moodle), снимет ограничение на срок жизни пароля и добавит в группу:
+
+```
+cat << 'EOF' > create_students.sh
+#!/bin/bash
+
+CSV_FILE="students.csv"
+DOMAIN="kab7.lan"
+GROUP_NAME="Students"
+
+if [ ! -f "$CSV_FILE" ]; then
+    echo "Файл $CSV_FILE не найден!"
+    exit 1
+fi
+
+# Создаем группу Students, если она еще не существует
+samba-tool group show "$GROUP_NAME" >/dev/null 2>&1 || samba-tool group add "$GROUP_NAME"
+
+while IFS=';' read -r username password firstname lastname || [ -n "$username" ]; do
+    # Пропускаем пустые строки и убираем возможные символы возврата каретки (\r) из Windows
+    username=$(echo "$username" | tr -d '\r' | xargs)
+    password=$(echo "$password" | tr -d '\r' | xargs)
+    firstname=$(echo "$firstname" | tr -d '\r' | xargs)
+    lastname=$(echo "$lastname" | tr -d '\r' | xargs)
+
+    [ -z "$username" ] && continue
+
+    echo "Создаю пользователя: $username ($firstname $lastname)..."
+    
+    samba-tool user create "$username" "$password" \
+        --given-name="$firstname" \
+        --surname="$lastname" \
+        --mail-address="${username}@${DOMAIN}"
+
+    if [ $? -eq 0 ]; then
+        samba-tool user setexpiry "$username" --noexpiry
+        samba-tool group addmembers "$GROUP_NAME" "$username"
+        echo "OK: $username успешно добавлен в $GROUP_NAME."
+    else
+        echo "ОШИБКА при создании $username!"
+    fi
+done < "$CSV_FILE"
+EOF
+
+chmod +x create_students.sh
+sudo ./create_students.sh
+```
+
+
+_(Проверить результат можно командой `sudo samba-tool group listmembers Students`)._
+
+---
+---
+
+
+
+
+
+
+
+---
+----
+
+## Если ошибки
+
+### 1. Проблема DNS resolving
+---
+
+1. **Уберите внешний DNS из настроек сетевого интерфейса**, оставив только адрес самого сервера (`192.168.1.52`), и перезапустите сеть (от имени `root`):
+
+```
+sudo nmcli con mod enp0s3 ipv4.dns "192.168.1.52"
+sudo systemctl restart NetworkManager
+```
+
+_(Проверьте через `cat /etc/resolv.conf` — там должна быть единственная строчка `nameserver 192.168.1.52`)._
+2. **Убедитесь, что служба `samba` действительно запущена и работает без ошибок:**
+
+```
+sudo systemctl status samba
+```
+
+_Если в статусе написано `inactive` или `masked` — выполните:_
+
+```
+sudo systemctl disable --now smb nmb winbind
+sudo systemctl unmask samba
+sudo systemctl enable --now samba
+```
+
+3. **Проверьте, что `krb5.conf` скопирован на место**, и повторите проверку:
+
+```
+sudo cp /var/lib/samba/private/krb5.conf /etc/krb5.conf
+host -t SRV _ldap._tcp.kab7.lan
+kinit administrator
+```
+---
+
+### 2. Проблема 53 порта (check /etc/resolv.conf)
+
+**Отключить службу:** `sudo systemctl disable --now systemd-resolved`
+
+**Удаалить символическую ссылку `/etc/resolv.conf` и создайте обычный статический файл с адресом вашего контроллера:**
+```
+sudo rm -f /etc/resolv.conf
+sudo tee /etc/resolv.conf << 'EOF'
+search kab7.lan
+nameserver 192.168.1.52
+EOF
+```
+
+**Перезапустить службы:** `sudo systemctl restart NetworkManager && sudo systemctl restart samba`
+
+Ну и заново проверить:
+```
+host -t SRV _ldap._tcp.kab7.lan
+kinit administrator
+```
+
+
+
+
+
+
+
+
+
+
+
